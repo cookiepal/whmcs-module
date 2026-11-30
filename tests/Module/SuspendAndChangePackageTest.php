@@ -62,16 +62,42 @@ final class SuspendAndChangePackageTest extends ModuleTestCase
         );
     }
 
-    public function testSuspendReportsAMissingDomain(): void
+    /** @return array<string, array{string, string, string, int, array<string, string>}> */
+    public static function websiteNotHeldAnswers(): array
     {
+        $notHeld = ['message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND'];
+        $unlinked = ['message' => 'This website is not linked to your agency.'];
+        $suspend = ['cookiepal_SuspendAccount', 'PUT', "it can't be suspended"];
+        $unsuspend = ['cookiepal_UnsuspendAccount', 'DELETE', "it can't be unsuspended"];
+        $plan = ['cookiepal_ChangePackage', 'PUT', "its plan can't change"];
+
+        return [
+            'suspend, not on the customer or not the agency\'s' => [...$suspend, 404, $notHeld],
+            'suspend, unlinked, from an older API' => [...$suspend, 401, $unlinked],
+            'unsuspend, not on the customer or not the agency\'s' => [...$unsuspend, 404, $notHeld],
+            'unsuspend, unlinked, from an older API' => [...$unsuspend, 401, $unlinked],
+            'change package, not on the customer or not the agency\'s' => [...$plan, 404, $notHeld],
+            'change package, unlinked, from an older API' => [...$plan, 401, $unlinked],
+        ];
+    }
+
+    /** @param array<string, string> $answer */
+    #[DataProvider('websiteNotHeldAnswers')]
+    public function testAWebsiteNotOnTheCustomerOrNotTheAgencysIsAClearMessage(
+        string $action,
+        string $method,
+        string $outcome,
+        int $status,
+        array $answer
+    ): void {
         $this->seedService();
-        $this->transport->expect('PUT', $this->domainPath('/suspension'), 404, [
-            'message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND',
-        ]);
+        $path = $action === 'cookiepal_ChangePackage' ? '/plan' : '/suspension';
+        $this->transport->expect($method, $this->domainPath($path), $status, $answer);
 
         $this->assertSame(
-            'CookiePal API error (404): domain not found [DOMAIN_NOT_FOUND]',
-            cookiepal_SuspendAccount($this->params())
+            'The website example.com is no longer on this CookiePal customer, or no longer linked to your agency, so '
+            . $outcome . '. Click Refresh status for what to do.',
+            $action($this->params())
         );
     }
 
@@ -106,15 +132,42 @@ final class SuspendAndChangePackageTest extends ModuleTestCase
         $this->assertSame('CookiePal API error (409): Conflict', cookiepal_UnsuspendAccount($this->params()));
     }
 
-    public function testUnsuspendReportsOwnership(): void
+    /** @return array<string, array{string, string, string}> */
+    public static function customerNotLinkedActions(): array
     {
+        return [
+            'suspend' => ['cookiepal_SuspendAccount', 'PUT', "it can't be suspended"],
+            'unsuspend' => ['cookiepal_UnsuspendAccount', 'DELETE', "it can't be unsuspended"],
+            'change package' => ['cookiepal_ChangePackage', 'PUT', "its plan can't change"],
+        ];
+    }
+
+    #[DataProvider('customerNotLinkedActions')]
+    public function testACustomerNotLinkedToTheAgencyIsAClearMessage(
+        string $action,
+        string $method,
+        string $outcome
+    ): void {
         $this->seedService();
-        $this->transport->expect('DELETE', $this->domainPath('/suspension'), 401, [
+        $path = $action === 'cookiepal_ChangePackage' ? '/plan' : '/suspension';
+        $this->transport->expect($method, $this->domainPath($path), 401, [
             'message' => 'Customer does not belong to this agency',
         ]);
 
         $this->assertSame(
-            'CookiePal API error (401): Customer does not belong to this agency',
+            'CookiePal customer ' . self::CUSTOMER . " isn't linked to this server's agency, so " . $outcome
+            . '. Click Refresh status for what to do.',
+            $action($this->params())
+        );
+    }
+
+    public function testAnyOtherUnauthorizedAnswerIsReportedAsItIs(): void
+    {
+        $this->seedService();
+        $this->transport->expect('DELETE', $this->domainPath('/suspension'), 401, ['message' => 'Unauthorized']);
+
+        $this->assertStringStartsWith(
+            'CookiePal received no API key (401).',
             cookiepal_UnsuspendAccount($this->params())
         );
     }

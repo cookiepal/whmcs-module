@@ -75,7 +75,8 @@ final class ApiException extends \RuntimeException
         return $this->errorCode !== '' ? $text . ' [' . $this->errorCode . ']' : $text;
     }
 
-    private function hasMessage(string $message): bool
+    /** True when the message is this one, ignoring case and surrounding spaces: for answers that carry no code. */
+    public function hasMessage(string $message): bool
     {
         return strcasecmp(trim($this->getMessage()), $message) === 0;
     }

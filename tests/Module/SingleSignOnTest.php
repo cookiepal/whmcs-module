@@ -20,6 +20,8 @@ final class SingleSignOnTest extends ModuleTestCase
     private const LINK = 'https://app.cookiepal.io/sso#code=Zm9vYmFy';
     private const UNAVAILABLE = "We couldn't open your CookiePal dashboard right now. "
         . 'Try again in a few minutes, or contact us.';
+    private const MISSING = 'This website is no longer set up through us on CookiePal. '
+        . 'Contact us if you think this is wrong.';
 
     /** @param array<string, string> $body */
     private function ssoAnswers(int $status, array $body): void
@@ -50,13 +52,44 @@ final class SingleSignOnTest extends ModuleTestCase
     }
 
     /** @return array<string, array{int, array<string, string>}> */
+    public static function goneFromCookiePal(): array
+    {
+        return [
+            'the website, or not the agency\'s' => [
+                404,
+                ['message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND'],
+            ],
+            'the website unlinked, from an older API' => [
+                401,
+                ['message' => 'This website is not linked to your agency.'],
+            ],
+            'the website, from an API without its code' => [
+                400,
+                ['message' => 'Domain does not belong to the specified customer'],
+            ],
+            'the customer' => [404, ['message' => 'customer not found', 'code' => 'CUSTOMER_NOT_FOUND']],
+        ];
+    }
+
+    /** @param array<string, string> $body */
+    #[DataProvider('goneFromCookiePal')]
+    public function testAWebsiteGoneFromCookiePalTellsTheClientItIsMissing(int $status, array $body): void
+    {
+        $this->ssoAnswers($status, $body);
+
+        $this->assertSame(
+            ['success' => false, 'errorMsg' => self::MISSING],
+            cookiepal_ServiceSingleSignOn($this->params())
+        );
+    }
+
+    /** @return array<string, array{int, array<string, string>}> */
     public static function failures(): array
     {
         return [
             'no user to sign in as' => [404, ['message' => 'user not found', 'code' => 'USER_NOT_FOUND']],
-            'customer gone' => [404, ['message' => 'customer not found', 'code' => 'CUSTOMER_NOT_FOUND']],
             'a refused key' => [403, ['message' => 'Forbidden']],
-            'a bad request' => [400, ['message' => 'Domain does not belong to the specified customer']],
+            'a bad request' => [400, ['message' => 'domainId is required']],
             'a link that is not https' => [200, ['url' => 'javascript:alert(1)']],
         ];
     }
@@ -106,12 +139,9 @@ final class SingleSignOnTest extends ModuleTestCase
     {
         define('ADMINAREA', true);
 
-        $this->ssoAnswers(400, ['message' => 'Domain does not belong to the specified customer']);
+        $this->ssoAnswers(400, ['message' => 'domainId is required']);
         $this->assertSame(
-            [
-                'success' => false,
-                'errorMsg' => 'CookiePal API error (400): Domain does not belong to the specified customer',
-            ],
+            ['success' => false, 'errorMsg' => 'CookiePal API error (400): domainId is required'],
             cookiepal_ServiceSingleSignOn($this->params())
         );
 
@@ -123,6 +153,18 @@ final class SingleSignOnTest extends ModuleTestCase
         );
         $this->assertSame(
             'This CookiePal customer has no user to sign in as. Contact CookiePal support (support@cookiepal.io).',
+            cookiepal_ServiceSingleSignOn($this->params())['errorMsg']
+        );
+
+        $this->transport->expect(
+            'POST',
+            $this->customerPath() . '/sso',
+            404,
+            ['message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND']
+        );
+        $this->assertSame(
+            'This website is no longer on the CookiePal customer, or no longer linked to your agency. Click Refresh '
+            . 'status for what to do.',
             cookiepal_ServiceSingleSignOn($this->params())['errorMsg']
         );
 
