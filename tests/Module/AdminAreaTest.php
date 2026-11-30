@@ -7,6 +7,7 @@ namespace CookiePal\Tests\Module;
 use CookiePal\Tests\Support\FakeDatabase;
 use CookiePal\Tests\Support\ModuleLog;
 use CookiePal\Tests\Support\ModuleTestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use WHMCS\Module\Server\CookiePal\Module;
 use WHMCS\Module\Server\CookiePal\ServiceStore;
 use WHMCS\Module\Server\CookiePal\Transport;
@@ -93,7 +94,8 @@ final class AdminAreaTest extends ModuleTestCase
         $this->transport->expect('GET', $this->customerPath(), 200, $this->customerBody([]));
 
         $this->assertSame(
-            'This website is no longer on the CookiePal customer, or no longer linked to your agency.',
+            'This website is no longer on the CookiePal customer, or no longer linked to your agency. Click Refresh '
+            . 'status for what to do.',
             cookiepal_AdminServicesTabFields($this->params())['CookiePal status']
         );
     }
@@ -185,6 +187,45 @@ final class AdminAreaTest extends ModuleTestCase
         );
     }
 
+    /** @return array<string, array{int, array<string, string>, string}> */
+    public static function scanNotHeldAnswers(): array
+    {
+        $website = 'The website example.com is no longer on this CookiePal customer, or no longer linked to your '
+            . "agency, so it can't be scanned. Click Refresh status for what to do.";
+
+        return [
+            'website not on the customer or not the agency\'s' => [
+                404,
+                ['message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND'],
+                $website,
+            ],
+            'website unlinked, from an older API' => [
+                401,
+                ['message' => 'This website is not linked to your agency.'],
+                $website,
+            ],
+            'customer not linked' => [
+                401,
+                ['message' => 'Customer does not belong to this agency'],
+                'CookiePal customer ' . self::CUSTOMER . " isn't linked to this server's agency, so it can't be "
+                    . 'scanned. Click Refresh status for what to do.',
+            ],
+        ];
+    }
+
+    /** @param array<string, string> $answer */
+    #[DataProvider('scanNotHeldAnswers')]
+    public function testStartScanOnAWebsiteNoLongerTheAgencysIsAClearMessage(
+        int $status,
+        array $answer,
+        string $message
+    ): void {
+        $this->seedService();
+        $this->transport->expect('POST', '/external/scan', $status, $answer);
+
+        $this->assertSame($message, cookiepal_StartScan($this->params()));
+    }
+
     public function testRefreshStatusReadsTheCustomer(): void
     {
         $this->seedService();
@@ -198,13 +239,44 @@ final class AdminAreaTest extends ModuleTestCase
         $this->assertSame('success', cookiepal_RefreshStatus($this->params()));
     }
 
+    public function testRefreshStatusReportsACustomerNoLongerLinked(): void
+    {
+        $this->seedService();
+        $this->transport->expect('GET', $this->customerPath(), 401, [
+            'message' => 'Customer does not belong to this agency',
+        ]);
+
+        $this->assertSame(
+            'CookiePal customer ' . self::CUSTOMER . " isn't linked to this server's agency. If the server's API key "
+            . "is another agency's, put your agency's key in its Password field, then click Refresh status again. If "
+            . 'the client unlinked their websites, they can link example.com again with your agency code ("Link to '
+            . 'agency" in their CookiePal dashboard). Otherwise run Terminate to end the service; it deletes nothing '
+            . "that isn't linked to your agency.",
+            cookiepal_RefreshStatus($this->params())
+        );
+    }
+
+    public function testRefreshStatusReportsAnyOtherUnauthorizedReadAsIs(): void
+    {
+        $this->seedService();
+        $this->transport->expect('GET', $this->customerPath(), 401, ['message' => 'Unauthorized']);
+
+        $this->assertStringStartsWith(
+            'CookiePal received no API key (401).',
+            cookiepal_RefreshStatus($this->params())
+        );
+    }
+
     public function testRefreshStatusReportsAMissingWebsite(): void
     {
         $this->seedService();
         $this->transport->expect('GET', $this->customerPath(), 200, $this->customerBody([]));
 
         $this->assertSame(
-            'The website example.com is no longer on this CookiePal customer, or no longer linked to your agency.',
+            'The website example.com is no longer on this CookiePal customer, or no longer linked to your agency. '
+            . 'If the client unlinked it, they can link it again with your agency code ("Link to agency" in their '
+            . 'CookiePal dashboard). Otherwise run Terminate to end the service; it deletes nothing that isn\'t linked '
+            . 'to your agency.',
             cookiepal_RefreshStatus($this->params())
         );
     }

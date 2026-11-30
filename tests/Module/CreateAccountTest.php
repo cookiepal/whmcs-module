@@ -378,6 +378,50 @@ final class CreateAccountTest extends ModuleTestCase
         $this->assertSame('example.com', $this->row()['domain_id'] ?? null);
     }
 
+    public function testAReplayedWebsiteNoLongerTheAgencysBeforeItsPlanCallSaysCreateCantFinish(): void
+    {
+        $this->seedService(100, 7, self::CUSTOMER, 'first.com');
+        $this->transport
+            ->expect('POST', '/external/domain', 200, $this->addedDomainBody('example.com', plan: 'free'))
+            ->expect('PUT', $this->domainPath('/plan'), 404, [
+                'message' => 'domain not found', 'code' => 'DOMAIN_NOT_FOUND',
+            ]);
+
+        $this->assertSame(
+            'The website example.com is no longer on this CookiePal customer, or no longer linked to your agency, so '
+            . "Create can't finish. Contact CookiePal support (support@cookiepal.io) with the service ID.",
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row(101));
+    }
+
+    public function testACreateStillRunningForANewCustomerSaysToRunCreateAgain(): void
+    {
+        $this->transport->expect('POST', '/external/customer', 409, [
+            'message' => 'A create for this website is in progress', 'code' => 'CREATE_IN_PROGRESS',
+        ]);
+
+        $this->assertSame(
+            'CookiePal is still setting up this website. Run Create again in a minute.',
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row());
+    }
+
+    public function testACreateStillRunningForAnAddedWebsiteSaysToRunCreateAgain(): void
+    {
+        $this->seedService(100, 7, self::CUSTOMER, 'first.com');
+        $this->transport->expect('POST', '/external/domain', 409, [
+            'message' => 'A create for this website is in progress', 'code' => 'CREATE_IN_PROGRESS',
+        ]);
+
+        $this->assertSame(
+            'CookiePal is still setting up this website. Run Create again in a minute.',
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row(101));
+    }
+
     public function testAFailedPlanCallAfterAReplayOnAnAddedWebsiteSavesNothing(): void
     {
         // A 404 here fails the Create: it must not be read as "the customer is gone", which starts a new customer.
@@ -676,15 +720,19 @@ final class CreateAccountTest extends ModuleTestCase
         $this->assertNull($this->row(101));
     }
 
-    public function testADomainAlreadyExistsThatTheCustomerDoesNotHaveIsAnError(): void
+    public function testADomainOnTheCustomerThatIsNotTheAgencysSaysHowToLinkIt(): void
     {
+        // The GET lists only the agency's websites: the client added this one in CookiePal, or another agency has it.
         $this->seedService(100, 7, self::CUSTOMER, 'first.com');
         $this->transport
             ->expect('POST', '/external/domain', 409, self::DOMAIN_EXISTS)
             ->expect('GET', $this->customerPath(), 200, $this->customerBody([$this->domainItem('first.com')]));
 
         $this->assertSame(
-            'CookiePal API error (409): domain already exists [DOMAIN_EXISTS]',
+            "The website example.com is already on this client's CookiePal customer, but it isn't linked to your "
+            . 'agency: the client added it in CookiePal, or another agency manages it. The client can link it to '
+            . 'your agency with your agency code ("Link to agency" in their CookiePal dashboard), then run Create '
+            . 'again. Or contact CookiePal support (support@cookiepal.io).',
             cookiepal_CreateAccount($this->params())
         );
         $this->assertNull($this->row(101));
@@ -797,11 +845,162 @@ final class CreateAccountTest extends ModuleTestCase
     {
         $terminatedAt = ServiceStore::now(-$age);
         $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt);
-        $this->transport->expect('POST', '/external/customer', 409, self::ELSEWHERE);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), 200, $this->scheduledCustomerBody([
+                $this->domainItem('example.com', ['status' => 'inactive']),
+            ]));
 
         $this->assertSame(self::stillRemoving(100, $terminatedAt), cookiepal_CreateAccount($this->params()));
         $this->assertNull($this->row(101));
-        $this->assertSame(['POST /external/customer'], $this->transport->sent());
+        $this->assertSame(
+            ['POST /external/customer', 'GET ' . $this->customerPath()],
+            $this->transport->sent()
+        );
+    }
+
+    public function testOrderingAgainAWebsiteCookiePalKeptOnTerminateSaysSo(): void
+    {
+        // Terminate couldn't delete it (the customer's only active website, on a customer with websites the
+        // agency doesn't manage), so it suspended it and ended the service.
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), 200, $this->customerBody([
+                $this->domainItem('example.com', ['suspended' => true]),
+            ]));
+
+        $this->assertSame(
+            "This client's CookiePal service #100 was terminated on " . $terminatedAt . ' UTC, but CookiePal kept '
+            . 'its website example.com (the Activity Log says why). Contact CookiePal support (support@cookiepal.io) '
+            . "with service #100's ID.",
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row(101));
+    }
+
+    /** @return array<string, array{int, array<string, mixed>}> */
+    public static function removedWebsiteAnswers(): array
+    {
+        return [
+            'the website scheduled' => [200, ['domains' => [[
+                'domainId' => 'example.com', 'status' => 'inactive', 'scheduledDeletion' => '2026-11-27T10:00:00Z',
+            ]]]],
+            'the customer scheduled' => [200, [
+                'domains' => [['domainId' => 'example.com', 'status' => 'inactive']],
+                'scheduledDeletion' => '2026-11-27T10:00:00Z',
+            ]],
+            'the customer gone' => [404, ['message' => 'customer not found']],
+            'a failed read' => [500, ['message' => 'Internal server error']],
+        ];
+    }
+
+    /** @param array<string, mixed> $body */
+    #[DataProvider('removedWebsiteAnswers')]
+    public function testOrderingAgainAWebsiteNotKeptSaysItIsStillBeingRemoved(int $status, array $body): void
+    {
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), $status, $body);
+
+        $this->assertSame(self::stillRemoving(100, $terminatedAt), cookiepal_CreateAccount($this->params()));
+    }
+
+    /** @return array<string, array{int, array<string, mixed>}> */
+    public static function websiteNotVisibleAnswers(): array
+    {
+        return [
+            'the website no longer listed' => [200, ['domains' => [['domainId' => 'second.com']]]],
+            'the customer unlinked' => [401, ['message' => 'Customer does not belong to this agency']],
+        ];
+    }
+
+    /** @param array<string, mixed> $body */
+    #[DataProvider('websiteNotVisibleAnswers')]
+    public function testOrderingAgainOnAnotherServerSaysTheOldWebsiteIsStillBeingRemoved(int $status, array $body): void
+    {
+        // Another server's key may be another agency's, so what it can't see says nothing about the old website.
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt, '2026-11-20 10:00:00', 2);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), $status, $body);
+
+        $this->assertSame(self::stillRemoving(100, $terminatedAt), cookiepal_CreateAccount($this->params()));
+    }
+
+    /** @param array<string, mixed> $body */
+    #[DataProvider('websiteNotVisibleAnswers')]
+    public function testOrderingAgainAWebsiteNoLongerTheAgencysSaysItIsRegisteredElsewhere(
+        int $status,
+        array $body
+    ): void {
+        // Terminate ended the service without deleting: the website, or its customer, was no longer the agency's.
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', ServiceStore::now(-3600));
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), $status, $body);
+
+        $this->assertStringStartsWith(
+            'The domain example.com is already registered to another CookiePal account.',
+            cookiepal_CreateAccount($this->params())
+        );
+    }
+
+    public function testOrderingAgainOnAnotherServerThatSeesTheKeptWebsiteSaysCookiePalKeptIt(): void
+    {
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt, '2026-11-20 10:00:00', 2);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), 200, $this->customerBody([
+                $this->domainItem('example.com', ['suspended' => true]),
+            ]));
+
+        $this->assertStringContainsString(
+            'but CookiePal kept its website example.com',
+            cookiepal_CreateAccount($this->params())
+        );
+    }
+
+    public function testAddingADomainNoLongerTheAgencysOnTheClientsOldCustomerSaysItIsRegisteredElsewhere(): void
+    {
+        $this->seedService(100, 7, self::OTHER_CUSTOMER, 'example.com', ServiceStore::now(-3600));
+        $this->seedService(102, 7, self::CUSTOMER, 'second.com');
+        $this->transport
+            ->expect('POST', '/external/domain', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(self::OTHER_CUSTOMER), 401, [
+                'message' => 'Customer does not belong to this agency',
+            ]);
+
+        $this->assertStringStartsWith(
+            'The domain example.com is already registered to another CookiePal account.',
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row(101));
+    }
+
+    public function testOrderingAgainAnInactiveWebsiteCookiePalKeptSaysSo(): void
+    {
+        // Terminate couldn't delete the inactive website, and ended the service.
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::CUSTOMER, 'example.com', $terminatedAt);
+        $this->transport
+            ->expect('POST', '/external/customer', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(), 200, $this->customerBody([
+                $this->domainItem('example.com', ['status' => 'inactive']),
+            ]));
+
+        $this->assertSame(
+            "This client's CookiePal service #100 was terminated on " . $terminatedAt . ' UTC, but CookiePal kept '
+            . 'its website example.com (the Activity Log says why). Contact CookiePal support (support@cookiepal.io) '
+            . "with service #100's ID.",
+            cookiepal_CreateAccount($this->params())
+        );
+        $this->assertNull($this->row(101));
     }
 
     /** @return array<string, array{array<string, string>, int, non-empty-string}> */
@@ -875,7 +1074,7 @@ final class CreateAccountTest extends ModuleTestCase
         $this->assertNull($this->row(101));
     }
 
-    public function testAnEmailOnACustomerWhoseWebsitesAreAllInactiveSaysToWait(): void
+    public function testAnEmailOnAScheduledCustomerWhoseWebsitesAreAllInactiveSaysToWait(): void
     {
         // Deleting a customer dates the customer and makes its websites inactive without dating them.
         $terminatedAt = ServiceStore::now(-3600);
@@ -988,14 +1187,14 @@ final class CreateAccountTest extends ModuleTestCase
 
     public function testAddingADomainTheClientTerminatedOnAnotherCustomerSaysItIsBeingRemoved(): void
     {
-        $this->seedService(100, 7, self::OTHER_CUSTOMER, 'example.com', ServiceStore::now(-3600));
+        $terminatedAt = ServiceStore::now(-3600);
+        $this->seedService(100, 7, self::OTHER_CUSTOMER, 'example.com', $terminatedAt);
         $this->seedService(102, 7, self::CUSTOMER, 'second.com');
-        $this->transport->expect('POST', '/external/domain', 409, self::ELSEWHERE);
+        $this->transport
+            ->expect('POST', '/external/domain', 409, self::ELSEWHERE)
+            ->expect('GET', $this->customerPath(self::OTHER_CUSTOMER), 404, ['message' => 'customer not found']);
 
-        $this->assertStringStartsWith(
-            "This client's CookiePal service #100 was terminated on",
-            cookiepal_CreateAccount($this->params())
-        );
+        $this->assertSame(self::stillRemoving(100, $terminatedAt), cookiepal_CreateAccount($this->params()));
     }
 
     public function testARefusedKeyIsReported(): void

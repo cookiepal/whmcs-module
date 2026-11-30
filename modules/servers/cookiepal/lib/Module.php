@@ -23,6 +23,18 @@ final class Module
     /** The API's 401 message for a website this agency doesn't hold. Other 401s have other messages. */
     private const NOT_LINKED_TO_AGENCY = 'This website is not linked to your agency.';
 
+    /**
+     * The API's 401 message for a customer that doesn't list this agency: the agency was unlinked from all of the
+     * customer's websites, or the key is another agency's.
+     */
+    private const CUSTOMER_NOT_LINKED = 'Customer does not belong to this agency';
+
+    /** What a website or customer that isn't this agency's any more means for Create (see notHeldMessage). */
+    private const CREATE_CANT_FINISH = 'so Create can\'t finish';
+
+    /** The SSO route's codeless 400 for a website not on the customer, from before its 404 DOMAIN_NOT_FOUND. */
+    private const WEBSITE_NOT_ON_CUSTOMER = 'Domain does not belong to the specified customer';
+
     /** CookiePal deletes a removed customer or website a day later; this allows for the deletion running late. */
     private const REMOVAL_WINDOW_SECONDS = 2 * 86400;
 
@@ -78,6 +90,7 @@ final class Module
                     $plan,
                     $serviceId,
                     $clientId,
+                    $serverId,
                     $key
                 );
                 if ($domainId !== null) {
@@ -118,6 +131,15 @@ final class Module
                         'This CookiePal website is scheduled for deletion, so it can\'t be suspended.'
                     );
                 }
+                $notHeld = self::notHeldMessage(
+                    $e,
+                    $record->customerId,
+                    $record->domainId,
+                    'so it can\'t be suspended'
+                );
+                if ($notHeld !== null) {
+                    throw new ModuleException($notHeld);
+                }
                 throw $e;
             }
 
@@ -138,6 +160,15 @@ final class Module
                         'This CookiePal website is scheduled for deletion, so it can\'t be unsuspended.'
                     );
                 }
+                $notHeld = self::notHeldMessage(
+                    $e,
+                    $record->customerId,
+                    $record->domainId,
+                    'so it can\'t be unsuspended'
+                );
+                if ($notHeld !== null) {
+                    throw new ModuleException($notHeld);
+                }
                 throw $e;
             }
 
@@ -151,7 +182,13 @@ final class Module
         return self::run('ChangePackage', $params, function () use ($params): string {
             $record = self::liveRecord($params);
             $plan = Plan::fromParams($params);
-            self::setPlan(self::api($params, 'ChangePackage'), $record->customerId, $record->domainId, $plan);
+            self::setPlan(
+                self::api($params, 'ChangePackage'),
+                $record->customerId,
+                $record->domainId,
+                $plan,
+                'so its plan can\'t change'
+            );
 
             return 'success';
         });
@@ -160,7 +197,8 @@ final class Module
     /**
      * Removes the service's website, or its whole CookiePal customer when nothing else uses it.
      * The customer is never deleted while another live service of this WHMCS points at it, and CookiePal
-     * refuses to delete one that has websites this agency doesn't manage: then only the website goes.
+     * refuses to delete one that has websites this agency doesn't manage: then only the website is deleted, or
+     * suspended when CookiePal won't delete it either.
      *
      * @param array<string, mixed> $params
      */
@@ -175,15 +213,27 @@ final class Module
             }
 
             $api = self::api($params, 'TerminateAccount');
+            // The Activity Log line saying why CookiePal kept something, written once the service has ended.
+            $line = null;
             try {
                 $customer = $api->getCustomer($record->customerId);
             } catch (ApiException $e) {
-                if (!$e->is(404)) {
+                $unlinked = self::isUnlinked($e, self::CUSTOMER_NOT_LINKED);
+                if (!$e->is(404) && !$unlinked) {
                     throw $e;
                 }
-                $store->markTerminated($serviceId);
+                if ($unlinked) {
+                    // Unlinking the agency from all the customer's websites unlinks the customer too. Another
+                    // agency's key gets the same answer, and once the service ends Terminate won't call CookiePal
+                    // again, so the line gives the way back.
+                    $line = 'service #' . $serviceId . ' is terminated without deleting anything in CookiePal: '
+                        . 'customer ' . $record->customerId . ' is no longer linked to your agency. If this server\'s '
+                        . 'API key is another agency\'s, put your agency\'s key back and contact CookiePal support ('
+                        . self::SUPPORT_EMAIL . ') with the service ID to remove its website ' . $record->domainId
+                        . ': running Terminate again won\'t call CookiePal.';
+                }
 
-                return 'success';
+                return self::endService($store, $serviceId, $line);
             }
 
             $own = self::findDomain($customer, $record->domainId);
@@ -198,38 +248,52 @@ final class Module
                 try {
                     self::ignoreNotFound(fn () => $api->deleteCustomer($record->customerId));
                 } catch (ApiException $e) {
-                    if (!$e->is(409, 'CUSTOMER_HAS_OTHER_WEBSITES')) {
+                    if (self::isUnlinked($e, self::CUSTOMER_NOT_LINKED)) {
+                        // The customer moved away from this agency between the GET and the delete.
+                        $line = 'service #' . $serviceId . ' is terminated, but CookiePal didn\'t delete customer '
+                            . $record->customerId . ', because it\'s no longer linked to your agency.';
+                    } elseif (!$e->is(409, 'CUSTOMER_HAS_OTHER_WEBSITES')) {
                         throw $e;
-                    }
-                    // The customer also has websites this agency doesn't manage, which the GET doesn't list and
-                    // which keep the customer. Only the service's own website goes.
-                    if ($own === null) {
-                        Logger::activity(
-                            'service #' . $serviceId . ' is terminated without a call to CookiePal: its website '
-                            . $record->domainId . ' is no longer among your agency\'s websites on customer '
-                            . $record->customerId . ', and that customer has websites your agency doesn\'t manage.'
-                        );
+                    } elseif ($own === null) {
+                        // The customer also has websites this agency doesn't manage, which the GET doesn't list and
+                        // which keep the customer. Only the service's own website would go, and it's no longer among
+                        // this agency's websites either (deleted or unlinked).
+                        $line = self::notListedLine($serviceId, $record) . ', and that customer has websites your '
+                            . 'agency doesn\'t manage.';
                     } elseif (!self::isBeingRemoved($own)) {
-                        self::deleteWebsite($api, $serviceId, $record, $own, null, true);
+                        $line = self::deleteWebsite($api, $serviceId, $record, $own, null, true);
                     }
                 }
-            } elseif ($own !== null && !self::isBeingRemoved($own)) {
-                self::deleteWebsite($api, $serviceId, $record, $own, $sharedWith, false);
+            } elseif ($own === null) {
+                $line = self::notListedLine($serviceId, $record) . '.';
+            } elseif (!self::isBeingRemoved($own)) {
+                $line = self::deleteWebsite($api, $serviceId, $record, $own, $sharedWith, false);
             }
 
-            $store->markTerminated($serviceId);
-
-            return 'success';
+            return self::endService($store, $serviceId, $line);
         });
+    }
+
+    /** Marks the service terminated, then writes the Activity Log line, if any: a failed mark leaves no line. */
+    private static function endService(ServiceStore $store, int $serviceId, ?string $line): string
+    {
+        $store->markTerminated($serviceId);
+        if ($line !== null) {
+            Logger::activity($line);
+        }
+
+        return 'success';
     }
 
     /**
      * DELETE /external/domain for the service's website. Returns when the service can end: the website is
-     * deleted, already gone, or kept by CookiePal for a reason this writes to the Activity Log.
+     * deleted, already gone, or kept by CookiePal.
      *
      * @param array<mixed> $own the website's item from the customer GET
      * @param bool $customerHasOtherWebsites the customer delete was refused because the customer has websites
      *     this agency doesn't manage
+     *
+     * @return string|null the Activity Log line saying why CookiePal kept the website, or null when it is going
      */
     private static function deleteWebsite(
         ApiClient $api,
@@ -238,49 +302,64 @@ final class Module
         array $own,
         ?ServiceRecord $sharedWith,
         bool $customerHasOtherWebsites
-    ): void {
+    ): ?string {
         try {
             self::ignoreNotFound(fn () => $api->deleteDomain($record->customerId, $record->domainId));
         } catch (ApiException $e) {
             $kept = 'service #' . $serviceId . ' is terminated, but CookiePal didn\'t delete its ';
-            if ($e->is(401) && $e->getMessage() === self::NOT_LINKED_TO_AGENCY) {
-                // The website moved away from this agency between the GET and the delete. Any other 401 (no key,
-                // or a customer this key doesn't own) still fails.
-                Logger::activity(
-                    $kept . 'website ' . $record->domainId . ' on customer ' . $record->customerId
-                    . ', because it\'s no longer linked to your agency.'
-                );
-
-                return;
+            $website = 'website ' . $record->domainId . ' on customer ' . $record->customerId;
+            $notLinked = ', because it\'s no longer linked to your agency.';
+            if (self::isWebsiteUnlinked($e)) {
+                // The website, or its customer, moved away from this agency between the GET and the delete. Any
+                // other 401 (no key) still fails.
+                return $kept . $website . $notLinked;
             }
             if (!self::isUsable($own) && $e->is(400)) {
                 // An inactive website the API won't delete: its "only active domain" check can count against
                 // it when exactly one other website is active. The service ends; the website stays inactive.
                 // Any 400 counts, since the route's other 400 has no code to tell them apart.
-                Logger::activity(
-                    $kept . 'inactive website ' . $record->domainId . ' on customer ' . $record->customerId . ': '
-                    . $e->adminMessage()
-                );
-
-                return;
+                return $kept . 'inactive ' . $website . ': ' . $e->adminMessage();
             }
             if ($customerHasOtherWebsites && $e->is(400, 'ONLY_ACTIVE_DOMAIN')) {
-                // The customer's other websites, none of them this agency's, are all inactive. Neither delete is
-                // allowed, so the service ends and the website stays active in CookiePal.
-                Logger::activity(
-                    $kept . 'website ' . $record->domainId . ' on customer ' . $record->customerId
-                    . ', because it\'s the customer\'s only active website and the customer has websites your '
-                    . 'agency doesn\'t manage. The website stays in CookiePal. Contact CookiePal support ('
-                    . self::SUPPORT_EMAIL . ') if it should go.'
-                );
+                // The customer's other websites are all inactive, and some aren't this agency's. Neither delete is
+                // allowed, so the website is suspended: its banner goes off and the agency stops paying for it, as
+                // after a delete. One the customer pays for themselves can't be suspended, and costs the agency
+                // nothing.
+                $onlyActive = $kept . $website . ', because it\'s the customer\'s only active website and the '
+                    . 'customer has websites your agency doesn\'t manage.';
+                $stays = ' The website stays in CookiePal, ';
+                $next = '. Contact CookiePal support (' . self::SUPPORT_EMAIL . ') if it should go.';
+                try {
+                    $api->suspend($record->customerId, $record->domainId);
 
-                return;
+                    return $onlyActive . $stays . 'suspended' . $next;
+                } catch (ApiException $suspendError) {
+                    // Scheduled for deletion, or gone, since the delete: it is going, as after a delete.
+                    if ($suspendError->is(409, 'SCHEDULED_FOR_DELETION')
+                        || ($suspendError->is(404) && !$suspendError->is(404, 'DOMAIN_NOT_FOUND'))) {
+                        return null;
+                    }
+                    // No longer this agency's since the delete: CookiePal answers 404 DOMAIN_NOT_FOUND, or 401 on
+                    // an older API.
+                    if ($suspendError->is(404, 'DOMAIN_NOT_FOUND')) {
+                        return $onlyActive . ' CookiePal didn\'t suspend it either: it\'s no longer on the customer, '
+                            . 'or no longer linked to your agency.';
+                    }
+                    if (self::isWebsiteUnlinked($suspendError)) {
+                        return $onlyActive . ' CookiePal didn\'t suspend it either' . $notLinked;
+                    }
+                    if ($suspendError->is(409, 'PLAN_NOT_MANAGED_BY_AGENCY')) {
+                        return $onlyActive . $stays . 'on the plan the customer pays for' . $next;
+                    }
+                    throw $suspendError;
+                }
             }
             if ($sharedWith === null || !$e->is(400, 'ONLY_ACTIVE_DOMAIN')) {
                 throw $e;
             }
             // The other service's website isn't active in CookiePal, so this is the customer's
-            // only active one. Terminating that service first lets this one remove the customer.
+            // only active one. Terminating that service first lets this one remove the customer, or, when the
+            // customer has websites this agency doesn't manage, delete or suspend this website.
             throw new ModuleException(
                 'CookiePal won\'t remove ' . $record->domainId . ' because it\'s the customer\'s only '
                 . 'active website, and service #' . $sharedWith->serviceId . ' still uses that customer. '
@@ -288,6 +367,62 @@ final class Module
                 . 'or contact CookiePal support (' . self::SUPPORT_EMAIL . ').'
             );
         }
+
+        return null;
+    }
+
+    /** A 401 with one of the API's "not linked to your agency" messages, which carry no code. */
+    private static function isUnlinked(ApiException $e, string $message): bool
+    {
+        return $e->is(401) && $e->hasMessage($message);
+    }
+
+    /** A website route's 401 for a website, or a customer, no longer linked to this agency. */
+    private static function isWebsiteUnlinked(ApiException $e): bool
+    {
+        return self::isUnlinked($e, self::NOT_LINKED_TO_AGENCY) || self::isUnlinked($e, self::CUSTOMER_NOT_LINKED);
+    }
+
+    /**
+     * The plan, suspension, scan and SSO routes' answer for a website not on the customer or not this agency's:
+     * 404 DOMAIN_NOT_FOUND, or the 401 "not linked" from an API that answered that instead.
+     */
+    private static function isWebsiteNotHeld(ApiException $e): bool
+    {
+        return $e->is(404, 'DOMAIN_NOT_FOUND') || self::isUnlinked($e, self::NOT_LINKED_TO_AGENCY);
+    }
+
+    /**
+     * The admin's message when a website route answers that the website, or its customer, isn't this agency's any
+     * more; null for any other answer. $outcome says what that means for the action. Refresh status explains both
+     * cases, so that is the next step, except for Create, whose service has nothing to refresh yet.
+     */
+    private static function notHeldMessage(
+        ApiException $e,
+        string $customerId,
+        string $domainId,
+        string $outcome
+    ): ?string {
+        $next = $outcome === self::CREATE_CANT_FINISH
+            ? 'Contact CookiePal support (' . self::SUPPORT_EMAIL . ') with the service ID.'
+            : 'Click Refresh status for what to do.';
+        if (self::isWebsiteNotHeld($e)) {
+            return 'The website ' . $domainId . ' is no longer on this CookiePal customer, or no longer linked to '
+                . 'your agency, ' . $outcome . '. ' . $next;
+        }
+        if (self::isUnlinked($e, self::CUSTOMER_NOT_LINKED)) {
+            return 'CookiePal customer ' . $customerId . ' isn\'t linked to this server\'s agency, ' . $outcome . '. '
+                . $next;
+        }
+
+        return null;
+    }
+
+    /** The start of the Activity Log line for a service whose website the customer GET no longer lists. */
+    private static function notListedLine(int $serviceId, ServiceRecord $record): string
+    {
+        return 'service #' . $serviceId . ' is terminated without deleting anything in CookiePal: its website '
+            . $record->domainId . ' is no longer among your agency\'s websites on customer ' . $record->customerId;
     }
 
     /**
@@ -337,6 +472,17 @@ final class Module
                         . 'account needs two-factor authentication. They can sign in at app.cookiepal.io with the '
                         . 'email the invite went to.'
                     : Lang::forParams($params)['sso_sign_in']];
+            }
+            $websiteGone = self::isWebsiteNotHeld($e)
+                || ($e->is(400) && $e->hasMessage(self::WEBSITE_NOT_ON_CUSTOMER));
+            if (!$admin && ($websiteGone || $e->is(404, 'CUSTOMER_NOT_FOUND'))) {
+                // Gone from CookiePal, so trying again won't help: the client is told it's missing, as on the
+                // overview.
+                return ['success' => false, 'errorMsg' => Lang::forParams($params)['missing']];
+            }
+            if ($websiteGone) {
+                return ['success' => false, 'errorMsg' => 'This website is no longer on the CookiePal customer, or no '
+                    . 'longer linked to your agency. Click Refresh status for what to do.'];
             }
             $detail = $e->is(404, 'USER_NOT_FOUND')
                 ? 'This CookiePal customer has no user to sign in as. Contact CookiePal support ('
@@ -463,8 +609,10 @@ final class Module
         $domain = self::findDomain($customer, $record->domainId);
         if ($domain === null) {
             return $fields + [
-                'CookiePal status' => 'This website is no longer on the CookiePal customer, or no longer linked to '
-                    . 'your agency.',
+                'CookiePal status' => self::h(
+                    'This website is no longer on the CookiePal customer, or no longer linked to your agency. Click '
+                    . 'Refresh status for what to do.'
+                ),
             ];
         }
 
@@ -500,7 +648,15 @@ final class Module
     {
         return self::run('StartScan', $params, function () use ($params): string {
             $record = self::liveRecord($params);
-            self::api($params, 'StartScan')->startScan($record->customerId, $record->domainId);
+            try {
+                self::api($params, 'StartScan')->startScan($record->customerId, $record->domainId);
+            } catch (ApiException $e) {
+                $notHeld = self::notHeldMessage($e, $record->customerId, $record->domainId, 'so it can\'t be scanned');
+                if ($notHeld !== null) {
+                    throw new ModuleException($notHeld);
+                }
+                throw $e;
+            }
 
             return 'success';
         });
@@ -515,11 +671,26 @@ final class Module
     {
         return self::run('RefreshStatus', $params, function () use ($params): string {
             $record = self::liveRecord($params);
-            $customer = self::api($params, 'RefreshStatus')->getCustomer($record->customerId);
+            // Linking again is the client's to do, in CookiePal; Terminate deletes only what is still linked.
+            $relink = ' with your agency code ("Link to agency" in their CookiePal dashboard). Otherwise run Terminate '
+                . 'to end the service; it deletes nothing that isn\'t linked to your agency.';
+            try {
+                $customer = self::api($params, 'RefreshStatus')->getCustomer($record->customerId);
+            } catch (ApiException $e) {
+                if (!self::isUnlinked($e, self::CUSTOMER_NOT_LINKED)) {
+                    throw $e;
+                }
+                throw new ModuleException(
+                    'CookiePal customer ' . $record->customerId . ' isn\'t linked to this server\'s agency. If the '
+                    . 'server\'s API key is another agency\'s, put your agency\'s key in its Password field, then '
+                    . 'click Refresh status again. If the client unlinked their websites, they can link '
+                    . $record->domainId . ' again' . $relink
+                );
+            }
             if (self::findDomain($customer, $record->domainId) === null) {
                 throw new ModuleException(
                     'The website ' . $record->domainId . ' is no longer on this CookiePal customer, or no longer '
-                    . 'linked to your agency.'
+                    . 'linked to your agency. If the client unlinked it, they can link it again' . $relink
                 );
             }
 
@@ -617,16 +788,18 @@ final class Module
         string $plan,
         int $serviceId,
         int $clientId,
+        int $serverId,
         ?string $idempotencyKey
     ): ?string {
         try {
             $result = $api->addDomain($customerId, $domain, $plan, $idempotencyKey);
         } catch (ApiException $e) {
+            self::refuseCreateInProgress($e);
             if ($e->is(409, 'DOMAIN_EXISTS')) {
-                return self::confirmExistingDomain($api, $store, $customerId, $domain, $plan, $serviceId, $e);
+                return self::confirmExistingDomain($api, $store, $customerId, $domain, $plan, $serviceId);
             }
             if ($e->is(409, 'DOMAIN_REGISTERED_ELSEWHERE')) {
-                throw new ModuleException(self::elsewhereMessage($store, $clientId, $domain));
+                throw new ModuleException(self::elsewhereMessage($api, $store, $clientId, $serverId, $domain));
             }
             if ($e->is(404)) {
                 return null;
@@ -667,8 +840,9 @@ final class Module
     }
 
     /**
-     * The domain is already on this customer: an earlier Create whose answer was lost, or a second
-     * order for the same website. Only the first is completed, and on the product's plan.
+     * The domain is already on this customer: an earlier Create whose answer was lost, a second order for the same
+     * website, or a website the client added themselves or another agency manages, which the GET doesn't list.
+     * Only the first is completed, and on the product's plan.
      */
     private static function confirmExistingDomain(
         ApiClient $api,
@@ -676,12 +850,17 @@ final class Module
         string $customerId,
         string $domain,
         string $plan,
-        int $serviceId,
-        ApiException $conflict
+        int $serviceId
     ): string {
         $found = self::findDomain($api->getCustomer($customerId), $domain);
         if ($found === null) {
-            throw $conflict;
+            // On the customer, but the GET lists only this agency's websites.
+            throw new ModuleException(
+                'The website ' . $domain . ' is already on this client\'s CookiePal customer, but it isn\'t linked '
+                . 'to your agency: the client added it in CookiePal, or another agency manages it. The client can '
+                . 'link it to your agency with your agency code ("Link to agency" in their CookiePal dashboard), '
+                . 'then run Create again. Or contact CookiePal support (' . self::SUPPORT_EMAIL . ').'
+            );
         }
         // A website terminated earlier stays on the customer for a day before it is deleted.
         if (self::isBeingRemoved($found)) {
@@ -700,9 +879,20 @@ final class Module
         }
         $domainId = (string) $found['domainId'];
         self::refuseAnotherServicesWebsite($store, $customerId, $domainId, $serviceId);
-        self::setPlan($api, $customerId, $domainId, $plan);
+        self::setPlan($api, $customerId, $domainId, $plan, self::CREATE_CANT_FINISH);
 
         return $domainId;
+    }
+
+    /**
+     * 409 CREATE_IN_PROGRESS: an earlier call for the same website is still running. Running Create again sends the
+     * same idempotency key, so it gets that call's answer once it has finished.
+     */
+    private static function refuseCreateInProgress(ApiException $e): void
+    {
+        if ($e->is(409, 'CREATE_IN_PROGRESS')) {
+            throw new ModuleException('CookiePal is still setting up this website. Run Create again in a minute.');
+        }
     }
 
     /** A website that another live service already has is never given to this one. */
@@ -759,13 +949,14 @@ final class Module
         try {
             $result = $api->createCustomer($name, $email, $domain, $plan, $idempotencyKey);
         } catch (ApiException $e) {
+            self::refuseCreateInProgress($e);
             $elsewhere = $e->is(409, 'DOMAIN_REGISTERED_ELSEWHERE');
             if (!$elsewhere && !$e->is(409, 'USER_EXISTS')) {
                 throw $e;
             }
             // CookiePal deletes a terminated customer a day later; until then it holds the domain and the email.
             if ($elsewhere) {
-                throw new ModuleException(self::elsewhereMessage($store, $clientId, $domain));
+                throw new ModuleException(self::elsewhereMessage($api, $store, $clientId, $serverId, $domain));
             }
             $elsewhereLive = $clientId > 0 ? $store->findLiveForClientOnOtherServer($clientId, $serverId) : null;
             if ($elsewhereLive !== null) {
@@ -839,7 +1030,7 @@ final class Module
         }
         self::refuseAnotherServicesWebsite($store, $customerId, $domainId, $serviceId);
         if (Plan::fromApi($result['domain']['plan'] ?? null) !== $plan) {
-            self::setPlan($api, $customerId, $domainId, $plan);
+            self::setPlan($api, $customerId, $domainId, $plan, self::CREATE_CANT_FINISH);
         }
 
         return $domainId;
@@ -853,12 +1044,61 @@ final class Module
             : null;
     }
 
-    /** For a 409 DOMAIN_REGISTERED_ELSEWHERE: the client's own website being removed, or another account's. */
-    private static function elsewhereMessage(ServiceStore $store, int $clientId, string $domain): string
-    {
+    /**
+     * For a 409 DOMAIN_REGISTERED_ELSEWHERE: the client's own website being removed, or kept by CookiePal when its
+     * service was terminated, or another account's.
+     */
+    private static function elsewhereMessage(
+        ApiClient $api,
+        ServiceStore $store,
+        int $clientId,
+        int $serverId,
+        string $domain
+    ): string {
         $recent = self::recentlyTerminated($store, $clientId, $domain);
+        $state = $recent !== null ? self::terminatedWebsiteState($api, $recent, $serverId) : null;
+        if ($recent === null || $state === 'unlinked') {
+            // Not the client's recent website, or one that is no longer this agency's.
+            return self::registeredElsewhereMessage($domain);
+        }
+        if ($state === 'kept') {
+            return 'This client\'s CookiePal service #' . $recent->serviceId . ' was terminated on '
+                . $recent->terminatedAt . ' UTC, but CookiePal kept its website ' . $recent->domainId
+                . ' (the Activity Log says why). Contact CookiePal support (' . self::SUPPORT_EMAIL . ') with service #'
+                . $recent->serviceId . '\'s ID.';
+        }
 
-        return $recent !== null ? self::stillBeingRemovedMessage($recent) : self::registeredElsewhereMessage($domain);
+        return self::stillBeingRemovedMessage($recent);
+    }
+
+    /**
+     * What became of a recently terminated service's website:
+     * - 'removing': it, or its customer, is scheduled for deletion, or the customer is gone (404). A failed read
+     *   counts too, which keeps the message shown before this check, as does another server's key that can't see it.
+     * - 'kept': still on its customer and neither is scheduled: CookiePal refused to delete it.
+     * - 'unlinked': no longer this agency's: the customer GET doesn't list it, or answers that the customer isn't
+     *   linked. Only with the key of the server it was created on: another server's key may be another agency's.
+     *
+     * @return 'removing'|'kept'|'unlinked'
+     */
+    private static function terminatedWebsiteState(ApiClient $api, ServiceRecord $recent, int $serverId): string
+    {
+        try {
+            $customer = $api->getCustomer($recent->customerId);
+        } catch (ApiException $e) {
+            $unlinked = $recent->serverId === $serverId && self::isUnlinked($e, self::CUSTOMER_NOT_LINKED);
+
+            return $unlinked ? 'unlinked' : 'removing';
+        }
+        if (self::isScheduled($customer)) {
+            return 'removing';
+        }
+        $website = self::findDomain($customer, $recent->domainId);
+        if ($website === null) {
+            return $recent->serverId === $serverId ? 'unlinked' : 'removing';
+        }
+
+        return self::isBeingRemoved($website) ? 'removing' : 'kept';
     }
 
     private static function stillBeingRemovedMessage(ServiceRecord $recent): string
@@ -886,9 +1126,21 @@ final class Module
         } catch (ApiException $e) {
             return $e->is(401) ? 'unknown' : 'removing';
         }
+
+        return self::isScheduled($customer) ? 'removing' : 'kept';
+    }
+
+    /**
+     * The customer is scheduled for deletion: its own `scheduledDeletion`, as deleting a customer leaves its websites
+     * inactive without a date.
+     *
+     * @param array<mixed> $customer
+     */
+    private static function isScheduled(array $customer): bool
+    {
         $scheduled = $customer['scheduledDeletion'] ?? null;
 
-        return is_string($scheduled) && $scheduled !== '' ? 'removing' : 'kept';
+        return is_string($scheduled) && $scheduled !== '';
     }
 
     /** Saves the new ids, and leaves them in the Activity Log if the save fails. */
@@ -911,12 +1163,24 @@ final class Module
         }
     }
 
-    private static function setPlan(ApiClient $api, string $customerId, string $domainId, string $plan): void
-    {
+    /**
+     * PUT the plan. A conflict, or a website or customer no longer this agency's, is a clear message.
+     *
+     * @param string $notHeld what that means for the action: "so its plan can't change", or for Create
+     *     CREATE_CANT_FINISH
+     */
+    private static function setPlan(
+        ApiClient $api,
+        string $customerId,
+        string $domainId,
+        string $plan,
+        string $notHeld
+    ): void {
         try {
             $api->setPlan($customerId, $domainId, $plan);
         } catch (ApiException $e) {
             $message = $e->getStatus() === 409 ? (self::PLAN_CONFLICTS[$e->getErrorCode()] ?? null) : null;
+            $message ??= self::notHeldMessage($e, $customerId, $domainId, $notHeld);
             if ($message !== null) {
                 throw new ModuleException($message);
             }
