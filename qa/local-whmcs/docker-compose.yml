@@ -1,0 +1,52 @@
+# Local WHMCS for testing the CookiePal module. See README.md.
+# Everything listens on 127.0.0.1 only: a development licence install must not be public.
+name: whmcs-cookiepal
+
+services:
+  whmcs:
+    build: .
+    image: whmcs-cookiepal:php8.3
+    depends_on: [db, mail]
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      # Unzip the WHMCS release here (README step 2).
+      - ./whmcs:/var/www/html
+      # The module WHMCS loads: this repository's working tree, unless COOKIEPAL_MODULE_DIR says otherwise.
+      - ${COOKIEPAL_MODULE_DIR:-../../modules/servers/cookiepal}:/var/www/html/modules/servers/cookiepal
+    restart: unless-stopped
+
+  # WHMCS's cron (automation: overdue suspensions, terminations, the daily run).
+  # Module calls made from the admin area don't need it.
+  cron:
+    image: whmcs-cookiepal:php8.3
+    depends_on: [whmcs]
+    volumes:
+      - ./whmcs:/var/www/html
+      - ${COOKIEPAL_MODULE_DIR:-../../modules/servers/cookiepal}:/var/www/html/modules/servers/cookiepal
+    entrypoint: ["sh", "-c", "while true; do [ -f /var/www/html/configuration.php ] && su -s /bin/sh www-data -c 'php -q /var/www/html/crons/cron.php'; sleep 300; done"]
+    profiles: ["cron"]
+    restart: unless-stopped
+
+  db:
+    image: mariadb:11.4
+    # WHMCS doesn't support strict mode.
+    command: ["--sql-mode=", "--character-set-server=utf8mb3", "--collation-server=utf8mb3_unicode_ci"]
+    environment:
+      MARIADB_DATABASE: whmcs
+      MARIADB_USER: whmcs
+      MARIADB_PASSWORD: ${WHMCS_DB_PASSWORD:-whmcs-local-only}
+      MARIADB_ROOT_PASSWORD: ${WHMCS_DB_ROOT_PASSWORD:-root-local-only}
+    volumes:
+      - db:/var/lib/mysql
+    restart: unless-stopped
+
+  # Catches every email WHMCS sends (welcome mails, invoices). Web UI on http://localhost:8025.
+  mail:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "127.0.0.1:8025:8025"
+    restart: unless-stopped
+
+volumes:
+  db:

@@ -1,0 +1,16 @@
+{
+  "name": "cookiepal-whmcs-e2e",
+  "private": true,
+  "description": "End-to-end harness for the CookiePal WHMCS module: local WHMCS in Docker, CookiePal staging, headless Playwright.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dry": "./run.sh",
+    "live": "./run.sh --live"
+  },
+  "devDependencies": {
+    "playwright": "^1.58.0"
+  }
+}

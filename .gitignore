@@ -2,3 +2,8 @@ vendor/
 dist/
 .phpunit.cache/
 .DS_Store
+qa/e2e/node_modules/
+qa/e2e/results-*.md
+qa/e2e/.env
+qa/local-whmcs/whmcs/
+qa/local-whmcs/.env
