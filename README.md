@@ -147,6 +147,15 @@ docker run --rm -v "$PWD":/app -w /app php:8.3-cli vendor/bin/phpunit
 
 The tests replace WHMCS's `logModuleCall`, `logActivity`, `Capsule` and settings with stubs (`tests/Stubs/`) and the HTTP transport with a fake (`tests/Support/FakeTransport.php`), so they need neither WHMCS nor the network. The client area template is rendered with Smarty.
 
+### QA
+
+The unit tests cover the module's logic. To run the module against a real WHMCS and CookiePal's staging API, use
+[`qa/`](qa/): [`qa/local-whmcs/`](qa/local-whmcs/README.md) is a Docker Compose setup for a local WHMCS 9.1 with
+Mailpit (you need your own WHMCS licence), and [`qa/e2e/`](qa/e2e/README.md) is a one-command end-to-end harness
+that drives it through WHMCS's internal API and headless Playwright: a dry run makes no CookiePal call, and
+`--live` runs the full set against `dev-agency-api.cookiepal.io` with a staging agency key. Neither is part of the
+release zip.
+
 To release, set `Module::VERSION` and date the version's heading in `CHANGELOG.md`, then push a `v<version>` tag. The release workflow runs the CI tests on the tagged commit, checks that the three agree, builds the zip and attaches it to the GitHub release.
 
 ## Security

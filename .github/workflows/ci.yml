@@ -43,7 +43,7 @@ jobs:
           restore-keys: composer-${{ matrix.php }}-
 
       - name: Lint
-        run: find modules tests -name '*.php' -print0 | xargs -0 -n1 php -l
+        run: find modules tests qa -name '*.php' -print0 | xargs -0 -n1 php -l
 
       - name: Install
         run: composer install --no-interaction --no-progress --prefer-dist
